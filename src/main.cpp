@@ -263,6 +263,9 @@ static void loadFavoriteStations() {
     prefs.end();
 }
 
+// Forward declarations
+static void stopStream();
+
 // ============================================================================
 // Online Radio Search (Radio Browser API — no API key needed)
 // ============================================================================
