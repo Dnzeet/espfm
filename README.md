@@ -8,7 +8,8 @@ Firmware radio internet berbasis WiFi untuk **M5Stack Cardputer-Adv** (ESP32-S3 
 - **Preset EQ**: `FLAT`, `BASS`, `VOCAL`, `ROCK`, `TREBLE`, `WARM`, `CUSTOM`.
 - **Audio Output Cardputer-Adv Native**: Menggunakan `M5Cardputer.Speaker` (M5Unified) sehingga mendukung codec **ES8311 + NS4150B speaker 1W** dan jack headphone **3.5mm** otomatis.
 - **WiFi Scanner & Setup di Layar**: Tidak perlu hardcode SSID/password di kode. Tekan `W`, scan jaringan 2.4 GHz, pilih SSID, ketik password, otomatis tersimpan di NVS.
-- **12 Stasiun Radio Built-in** + dukungan stasiun kustom dari MicroSD (`/stations.txt`).
+- **Search Stasiun Online (Radio Browser API)**: Tanpa perlu cari atau input URL manual! Tekan `S`, ketik nama/genre/kode negara (contoh: `jazz`, `lofi`, `rock`, `ID` untuk Indonesia, atau kosong untuk Top Global), pilih, langsung putar atau tekan `F` untuk simpan ke favorit di NVS.
+- **12 Stasiun Radio Built-in** + favorit hasil search (maks. 16 di NVS) + dukungan stasiun kustom dari MicroSD (`/stations.txt`).
 - **UI Bebas Flicker** (`M5Canvas` sprite buffer): status bar (WiFi, baterai, volume, preset EQ), marquee judul lagu (`StreamTitle`), dan visualizer spektrum 16-bar dengan peak hold.
 
 ## Kontrol Keyboard (Cardputer-Adv)

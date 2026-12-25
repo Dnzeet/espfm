@@ -3,6 +3,8 @@
 #include <WiFi.h>
 #include <SPI.h>
 #include <SD.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
 #include <Preferences.h>
 #include <vector>
 
@@ -22,6 +24,8 @@
 enum AppScreen {
     SCREEN_PLAYER = 0,
     SCREEN_STATIONS,
+    SCREEN_SEARCH_INPUT,
+    SCREEN_SEARCH_RESULTS,
     SCREEN_EQ,
     SCREEN_WIFI_LIST,
     SCREEN_WIFI_PASS
@@ -58,6 +62,17 @@ static int currentStationIdx = 0;
 static int stationCursor = 0;
 static int stationScroll = 0;
 static bool sdLoaded = false;
+
+// Online Radio Browser search state
+static String searchQuery = "";
+static std::vector<RadioStation> searchResults;
+static int searchCursor = 0;
+static int searchScroll = 0;
+static bool isSearching = false;
+static String searchStatusMsg = "";
+static String toastMsg = "";
+static uint32_t toastUntil = 0;
+static const int MAX_FAVORITES = 16;
 
 // UI & playback state
 static AppScreen currentScreen = SCREEN_PLAYER;
@@ -196,6 +211,183 @@ static void saveEqPrefs() {
     prefs.end();
 }
 
+static void showToast(const String& msg, uint32_t durationMs = 1800) {
+    toastMsg = msg;
+    toastUntil = millis() + durationMs;
+}
+
+static bool saveFavoriteStation(const RadioStation& st) {
+    // Check duplicate URL
+    for (const auto& existing : stations) {
+        if (existing.url == st.url) {
+            showToast("Already saved!");
+            return false;
+        }
+    }
+
+    prefs.begin(PREFS_NAMESPACE, false);
+    int count = prefs.getInt("fav_n", 0);
+    if (count >= MAX_FAVORITES) {
+        prefs.end();
+        showToast("Favorites full (16)");
+        return false;
+    }
+
+    String idx = String(count);
+    prefs.putString(("fn" + idx).c_str(), st.name);
+    prefs.putString(("fg" + idx).c_str(), st.genre);
+    prefs.putString(("fu" + idx).c_str(), st.url);
+    prefs.putInt("fav_n", count + 1);
+    prefs.end();
+
+    stations.push_back(st);
+    showToast("Saved to List!");
+    return true;
+}
+
+static void loadFavoriteStations() {
+    prefs.begin(PREFS_NAMESPACE, true);
+    int count = prefs.getInt("fav_n", 0);
+    if (count < 0) count = 0;
+    if (count > MAX_FAVORITES) count = MAX_FAVORITES;
+    for (int i = 0; i < count; i++) {
+        String idx = String(i);
+        RadioStation st;
+        st.name = prefs.getString(("fn" + idx).c_str(), "");
+        st.genre = prefs.getString(("fg" + idx).c_str(), "Fav");
+        st.url = prefs.getString(("fu" + idx).c_str(), "");
+        if (st.name.length() > 0 && st.url.startsWith("http")) {
+            stations.push_back(st);
+        }
+    }
+    prefs.end();
+}
+
+// ============================================================================
+// Online Radio Search (Radio Browser API — no API key needed)
+// ============================================================================
+
+static String urlEncode(const String& str) {
+    String encoded = "";
+    for (size_t i = 0; i < str.length(); i++) {
+        char c = str.charAt(i);
+        if (isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            encoded += c;
+        } else if (c == ' ') {
+            encoded += "%20";
+        } else {
+            char buf[4];
+            snprintf(buf, sizeof(buf), "%%%02X", (unsigned char)c);
+            encoded += buf;
+        }
+    }
+    return encoded;
+}
+
+static void performStationSearch(const String& rawQuery) {
+    searchResults.clear();
+    searchCursor = 0;
+    searchScroll = 0;
+    searchStatusMsg = "";
+
+    if (WiFi.status() != WL_CONNECTED) {
+        searchStatusMsg = "No WiFi! Press [W] first";
+        return;
+    }
+
+    isSearching = true;
+    String q = rawQuery;
+    q.trim();
+
+    // Build Radio Browser API query (HTTP MP3 only for rock-solid ESP32-S3 streaming)
+    String url = "http://de1.api.radio-browser.info/json/stations/search?";
+    url += "codec=MP3&is_https=false&hidebroken=true&order=clickcount&reverse=true&limit=15";
+
+    if (q.length() == 2 && isalpha(q[0]) && isalpha(q[1])) {
+        // Two-letter country code shortcut (e.g. "ID", "US", "JP", "GB")
+        String cc = q;
+        cc.toUpperCase();
+        url += "&countrycode=" + cc;
+    } else if (q.length() > 0) {
+        url += "&name=" + urlEncode(q);
+    }
+
+    // Temporarily stop stream to free heap for HTTP JSON parsing
+    bool wasPlaying = (streamState == STATE_PLAYING || streamState == STATE_BUFFERING);
+    int prevIdx = currentStationIdx;
+    if (wasPlaying) {
+        stopStream();
+        streamState = STATE_PAUSED;
+    }
+
+    HTTPClient http;
+    http.setTimeout(8000);
+    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+    if (!http.begin(url)) {
+        searchStatusMsg = "HTTP begin failed";
+        isSearching = false;
+        return;
+    }
+    http.addHeader("User-Agent", "ESP-FM/1.0 (M5Cardputer-Adv)");
+
+    int httpCode = http.GET();
+    if (httpCode != HTTP_CODE_OK) {
+        searchStatusMsg = "API error (" + String(httpCode) + ")";
+        http.end();
+        isSearching = false;
+        return;
+    }
+
+    // Filter JSON so ArduinoJson only allocates the fields we need
+    JsonDocument filter;
+    filter[0]["name"] = true;
+    filter[0]["url_resolved"] = true;
+    filter[0]["countrycode"] = true;
+    filter[0]["bitrate"] = true;
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+    http.end();
+
+    if (err) {
+        searchStatusMsg = "Parse error";
+        isSearching = false;
+        return;
+    }
+
+    JsonArray arr = doc.as<JsonArray>();
+    for (JsonObject obj : arr) {
+        String name = obj["name"] | "";
+        String streamUrl = obj["url_resolved"] | "";
+        String cc = obj["countrycode"] | "";
+        int br = obj["bitrate"] | 0;
+
+        name.trim();
+        streamUrl.trim();
+        if (name.length() == 0 || !streamUrl.startsWith("http://")) continue;
+
+        RadioStation st;
+        st.name = name;
+        st.url = streamUrl;
+        if (cc.length() > 0 && br > 0) {
+            st.genre = cc + " " + String(br) + "k";
+        } else if (cc.length() > 0) {
+            st.genre = cc;
+        } else if (br > 0) {
+            st.genre = String(br) + "k";
+        } else {
+            st.genre = "Web";
+        }
+        searchResults.push_back(st);
+    }
+
+    if (searchResults.empty()) {
+        searchStatusMsg = "No stations found";
+    }
+    (void)prevIdx;
+    isSearching = false;
+}
+
 // ============================================================================
 // Stations (Built-in + Optional SD Card /stations.txt)
 // ============================================================================
@@ -243,6 +435,9 @@ static void loadStations() {
         }
     }
 
+    // Append user-saved favorite stations (from online search)
+    loadFavoriteStations();
+
     // Append built-in stations (always available even without SD card)
     for (size_t i = 0; i < BUILTIN_STATION_COUNT; i++) {
         stations.push_back(BUILTIN_STATIONS[i]);
@@ -277,15 +472,7 @@ static void stopStream() {
     }
 }
 
-static void startStream(int idx) {
-    if (stations.empty()) return;
-    if (idx < 0) idx = (int)stations.size() - 1;
-    if (idx >= (int)stations.size()) idx = 0;
-
-    currentStationIdx = idx;
-    stationCursor = idx;
-    saveStationPref();
-
+static void startStreamObj(const RadioStation& st) {
     stopStream();
     streamBitrate = "";
     errorMsg = "";
@@ -297,7 +484,6 @@ static void startStream(int idx) {
         return;
     }
 
-    const RadioStation& st = stations[currentStationIdx];
     streamState = STATE_CONNECTING;
     streamTitle = "Connecting...";
     streamStartTime = millis();
@@ -320,6 +506,17 @@ static void startStream(int idx) {
         errorMsg = "Stream open failed";
         streamTitle = "Tap [R] to retry";
     }
+}
+
+static void startStream(int idx) {
+    if (stations.empty()) return;
+    if (idx < 0) idx = (int)stations.size() - 1;
+    if (idx >= (int)stations.size()) idx = 0;
+
+    currentStationIdx = idx;
+    stationCursor = idx;
+    saveStationPref();
+    startStreamObj(stations[currentStationIdx]);
 }
 
 static void scheduleStreamStart(int idx, uint32_t delayMs = 200) {
@@ -571,7 +768,7 @@ static void drawPlayerScreen() {
         }
     }
 
-    drawBottomHint("[,/.]Stn [;/.]Vol [E]EQ [L]List [W]WiFi");
+    drawBottomHint("[,/.]Stn [S]Search [L]List [E]EQ [W]WiFi");
 }
 
 static void drawStationsScreen() {
@@ -784,15 +981,118 @@ static void drawWifiPassScreen() {
     drawBottomHint("[Type]Password [Del]Erase [Enter]Connect");
 }
 
+static void drawSearchInputScreen() {
+    drawTopBar();
+
+    canvas.setTextSize(1);
+    canvas.setTextColor(COL_ACCENT, COL_BG);
+    canvas.setCursor(8, 26);
+    canvas.print("SEARCH ONLINE RADIO");
+
+    canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.setCursor(8, 40);
+    canvas.print("Type name, genre, or country (ex: ID)");
+
+    canvas.fillRoundRect(6, 56, SCREEN_W - 12, 24, 4, COL_PANEL);
+    canvas.drawRoundRect(6, 56, SCREEN_W - 12, 24, 4, COL_ACCENT);
+
+    canvas.setTextColor(COL_TEXT, COL_PANEL);
+    canvas.setCursor(12, 64);
+    String shown = searchQuery;
+    if (shown.length() > 33) shown = shown.substring(shown.length() - 33);
+    canvas.print(shown);
+    if ((millis() / 400) % 2 == 0) {
+        canvas.print("_");
+    }
+
+    canvas.setTextColor(COL_ACCENT2, COL_BG);
+    canvas.setCursor(8, 89);
+    canvas.print("Tips: empty = Top Global, ID = Indonesia");
+    canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.setCursor(8, 102);
+    canvas.print("Source: Radio Browser API (MP3 HTTP)");
+
+    drawBottomHint("[Type]Query [Del]Erase [Enter]Search");
+}
+
+static void drawSearchResultsScreen() {
+    drawTopBar();
+
+    canvas.setTextSize(1);
+    canvas.setTextColor(COL_ACCENT, COL_BG);
+    canvas.setCursor(6, 22);
+    canvas.printf("RESULTS (%d)", (int)searchResults.size());
+    canvas.setTextColor(COL_MUTED, COL_BG);
+    canvas.setCursor(166, 22);
+    canvas.print("[S] New");
+
+    if (isSearching) {
+        canvas.setTextColor(COL_ACCENT2, COL_BG);
+        canvas.setCursor(44, 62);
+        canvas.print("Searching Radio Browser...");
+    } else if (searchResults.empty()) {
+        canvas.setTextColor(COL_WARN, COL_BG);
+        canvas.setCursor(28, 62);
+        canvas.print(searchStatusMsg.length() > 0 ? searchStatusMsg : "No stations found");
+    } else {
+        const int visibleRows = 5;
+        if (searchCursor < searchScroll) searchScroll = searchCursor;
+        if (searchCursor >= searchScroll + visibleRows) searchScroll = searchCursor - visibleRows + 1;
+
+        for (int r = 0; r < visibleRows; r++) {
+            int idx = searchScroll + r;
+            if (idx >= (int)searchResults.size()) break;
+
+            int y = 34 + r * 17;
+            bool selected = (idx == searchCursor);
+
+            if (selected) {
+                canvas.fillRoundRect(4, y, SCREEN_W - 8, 15, 3, COL_PANEL_LIGHT);
+                canvas.drawRoundRect(4, y, SCREEN_W - 8, 15, 3, COL_ACCENT);
+            }
+
+            canvas.setCursor(8, y + 4);
+            canvas.setTextColor(selected ? COL_TEXT : COL_MUTED);
+            String n = searchResults[idx].name;
+            if (n.length() > 21) n = n.substring(0, 20) + ".";
+            canvas.print(n);
+
+            String g = searchResults[idx].genre;
+            if (g.length() > 9) g = g.substring(0, 9);
+            canvas.setTextColor(COL_ACCENT2);
+            canvas.setCursor(SCREEN_W - (g.length() * 6) - 8, y + 4);
+            canvas.print(g);
+        }
+    }
+
+    drawBottomHint("[Enter]Play [F]Save [S]Search [Esc]Back");
+}
+
+static void drawToast() {
+    if (millis() >= toastUntil || toastMsg.length() == 0) return;
+    int tw = toastMsg.length() * 6 + 16;
+    int tx = (SCREEN_W - tw) / 2;
+    int ty = 48;
+    canvas.fillRoundRect(tx, ty, tw, 22, 4, COL_GOOD);
+    canvas.drawRoundRect(tx, ty, tw, 22, 4, COL_TEXT);
+    canvas.setTextColor(COL_BG, COL_GOOD);
+    canvas.setTextSize(1);
+    canvas.setCursor(tx + 8, ty + 7);
+    canvas.print(toastMsg);
+}
+
 static void renderUi() {
     canvas.fillSprite(COL_BG);
     switch (currentScreen) {
-        case SCREEN_PLAYER:    drawPlayerScreen(); break;
-        case SCREEN_STATIONS:  drawStationsScreen(); break;
-        case SCREEN_EQ:        drawEqScreen(); break;
-        case SCREEN_WIFI_LIST: drawWifiListScreen(); break;
-        case SCREEN_WIFI_PASS: drawWifiPassScreen(); break;
+        case SCREEN_PLAYER:         drawPlayerScreen(); break;
+        case SCREEN_STATIONS:       drawStationsScreen(); break;
+        case SCREEN_SEARCH_INPUT:   drawSearchInputScreen(); break;
+        case SCREEN_SEARCH_RESULTS: drawSearchResultsScreen(); break;
+        case SCREEN_EQ:             drawEqScreen(); break;
+        case SCREEN_WIFI_LIST:      drawWifiListScreen(); break;
+        case SCREEN_WIFI_PASS:      drawWifiPassScreen(); break;
     }
+    drawToast();
     canvas.pushSprite(0, 0);
 }
 
@@ -844,6 +1144,10 @@ static void handlePlayerKey(const Keyboard_Class::KeysState& ks, char c) {
     else if (lc == 'l') {
         stationCursor = currentStationIdx;
         currentScreen = SCREEN_STATIONS;
+    }
+    // Open Online Radio Search
+    else if (lc == 's') {
+        currentScreen = SCREEN_SEARCH_INPUT;
     }
     // Open Equalizer
     else if (lc == 'e') {
@@ -970,6 +1274,67 @@ static void handleWifiPassKey(const Keyboard_Class::KeysState& ks) {
     }
 }
 
+static void handleSearchInputKey(const Keyboard_Class::KeysState& ks) {
+    for (auto ch : ks.word) {
+        if (ch == '`' || ch == 0x1b) {
+            currentScreen = SCREEN_PLAYER;
+            return;
+        }
+        if (ch >= 32 && ch <= 126 && searchQuery.length() < 32) {
+            searchQuery += ch;
+        }
+    }
+    if (ks.del && searchQuery.length() > 0) {
+        searchQuery.remove(searchQuery.length() - 1);
+    }
+    if (ks.enter) {
+        currentScreen = SCREEN_SEARCH_RESULTS;
+        isSearching = true;
+        renderUi();
+        performStationSearch(searchQuery);
+    }
+}
+
+static void handleSearchResultsKey(const Keyboard_Class::KeysState& ks, char c) {
+    char lc = tolower(c);
+    if (c == ';' || lc == 'w' || c == ',') {
+        if (!searchResults.empty()) {
+            searchCursor--;
+            if (searchCursor < 0) searchCursor = (int)searchResults.size() - 1;
+        }
+    } else if (c == '.' || lc == '/' ) {
+        if (!searchResults.empty()) {
+            searchCursor++;
+            if (searchCursor >= (int)searchResults.size()) searchCursor = 0;
+        }
+    } else if (lc == 's') {
+        currentScreen = SCREEN_SEARCH_INPUT;
+    } else if (lc == 'f' && !searchResults.empty()) {
+        saveFavoriteStation(searchResults[searchCursor]);
+    } else if (c == '`' || c == 0x1b) {
+        currentScreen = SCREEN_PLAYER;
+    }
+    if (ks.enter && !searchResults.empty()) {
+        RadioStation st = searchResults[searchCursor];
+        // Add to stations list if not already present so player screen shows it cleanly
+        int foundIdx = -1;
+        for (size_t i = 0; i < stations.size(); i++) {
+            if (stations[i].url == st.url) {
+                foundIdx = (int)i;
+                break;
+            }
+        }
+        if (foundIdx < 0) {
+            stations.push_back(st);
+            foundIdx = (int)stations.size() - 1;
+        }
+        currentStationIdx = foundIdx;
+        stationCursor = foundIdx;
+        currentScreen = SCREEN_PLAYER;
+        startStreamObj(st);
+    }
+}
+
 static void handleKeyboard() {
     if (!M5Cardputer.Keyboard.isChange()) return;
     if (!M5Cardputer.Keyboard.isPressed()) return;
@@ -980,13 +1345,18 @@ static void handleKeyboard() {
         handleWifiPassKey(ks);
         return;
     }
+    if (currentScreen == SCREEN_SEARCH_INPUT) {
+        handleSearchInputKey(ks);
+        return;
+    }
 
     if (ks.word.empty() && ks.enter) {
         switch (currentScreen) {
-            case SCREEN_PLAYER:    handlePlayerKey(ks, 0); break;
-            case SCREEN_STATIONS:  handleStationsKey(ks, 0); break;
-            case SCREEN_EQ:        handleEqKey(ks, 0); break;
-            case SCREEN_WIFI_LIST: handleWifiListKey(ks, 0); break;
+            case SCREEN_PLAYER:         handlePlayerKey(ks, 0); break;
+            case SCREEN_STATIONS:       handleStationsKey(ks, 0); break;
+            case SCREEN_SEARCH_RESULTS: handleSearchResultsKey(ks, 0); break;
+            case SCREEN_EQ:             handleEqKey(ks, 0); break;
+            case SCREEN_WIFI_LIST:      handleWifiListKey(ks, 0); break;
             default: break;
         }
         return;
@@ -994,10 +1364,11 @@ static void handleKeyboard() {
 
     for (auto ch : ks.word) {
         switch (currentScreen) {
-            case SCREEN_PLAYER:    handlePlayerKey(ks, ch); break;
-            case SCREEN_STATIONS:  handleStationsKey(ks, ch); break;
-            case SCREEN_EQ:        handleEqKey(ks, ch); break;
-            case SCREEN_WIFI_LIST: handleWifiListKey(ks, ch); break;
+            case SCREEN_PLAYER:         handlePlayerKey(ks, ch); break;
+            case SCREEN_STATIONS:       handleStationsKey(ks, ch); break;
+            case SCREEN_SEARCH_RESULTS: handleSearchResultsKey(ks, ch); break;
+            case SCREEN_EQ:             handleEqKey(ks, ch); break;
+            case SCREEN_WIFI_LIST:      handleWifiListKey(ks, ch); break;
             default: break;
         }
     }
