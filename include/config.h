@@ -4,7 +4,7 @@
 
 // Firmware metadata
 #define ESPFM_NAME        "ESP-FM"
-#define ESPFM_VERSION     "1.0.0"
+#define ESPFM_VERSION     "1.1.0"
 
 // Display (M5Cardputer-Adv: 1.14" ST7789V2, 240x135)
 #define SCREEN_W          240
@@ -16,8 +16,8 @@
 #define SD_SPI_MOSI_PIN   14
 #define SD_SPI_CS_PIN     12
 
-// Audio streaming buffer (bytes)
-#define AUDIO_BUFFER_SIZE (32 * 1024)
+// Audio streaming buffer (bytes) - 48KB for smooth WiFi buffering while keeping heap for search/UI
+#define AUDIO_BUFFER_SIZE (48 * 1024)
 #define DEFAULT_VOLUME    140
 #define VOLUME_STEP       10
 #define MAX_VOLUME        255
